@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Starfall — Dknect Test Game</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #080b12; touch-action: none;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud {
+    position: absolute; left: 10px; bottom: 10px;
+    font-size: 10px; line-height: 1.6; color: #8b96a5;
+    background: rgba(0,0,0,.5); padding: 8px 10px; border-radius: 8px;
+    pointer-events: none;
+  }
+  .ok { color: #4ADE80; } .bad { color: #E5484D; } .hi { color: #F5C518; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════════════
+//  DKNECT SDK — creators: copy this block into your game.
+//  Talks to the host app from inside the sandboxed iframe.
+// ═══════════════════════════════════════════════════════════════════════════
+const DK = {
+  send(msg) {
+    try { parent.postMessage(Object.assign({ dknect: 1 }, msg), '*'); } catch (e) {}
+  },
+  ready()      { this.send({ type: 'ready' }); },
+  score(v)     { this.send({ type: 'score', value: v }); },
+  gameOver(v)  { this.send({ type: 'gameover', value: v }); },
+  save(str)    { this.send({ type: 'save', data: str }); }
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Storage probe — reveals whether the sandbox allows localStorage.
+//  With sandbox="allow-scripts" alone this THROWS (opaque origin).
+//  With allow-same-origin + a separate CDN origin, it works.
+// ═══════════════════════════════════════════════════════════════════════════
+let storageOK = false;
+function loadHigh() {
+  try {
+    const v = parseInt(localStorage.getItem('starfall.high') || '0', 10);
+    storageOK = true;
+    return isNaN(v) ? 0 : v;
+  } catch (e) { storageOK = false; return 0; }
+}
+function saveHigh(v) {
+  try { localStorage.setItem('starfall.high', String(v)); storageOK = true; }
+  catch (e) { storageOK = false; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Setup
+// ═══════════════════════════════════════════════════════════════════════════
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const hud = document.getElementById('hud');
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.floor(W * DPR); cv.height = Math.floor(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Input: keyboard state (the shim synthesizes these) …
+const keys = {};
+let sawKey = false;
+window.addEventListener('keydown', e => { keys[e.code] = true; sawKey = true; }, true);
+window.addEventListener('keyup',   e => { keys[e.code] = false; }, true);
+
+// … and the Gamepad API (the shim provides a virtual pad).
+function getPad() {
+  if (!navigator.getGamepads) return null;
+  const list = navigator.getGamepads();
+  for (let i = 0; i < list.length; i++) if (list[i]) return list[i];
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Game state
+// ═══════════════════════════════════════════════════════════════════════════
+let player, bullets, enemies, stars, particles;
+let score, lives, best, over, spawnT, shootCD, lastSent, driver;
+
+function reset() {
+  player = { x: W / 2, y: H - 70, w: 26, h: 30, speed: 340 };
+  bullets = []; enemies = []; particles = [];
+  stars = Array.from({ length: 70 }, () => ({
+    x: Math.random() * W, y: Math.random() * H,
+    z: Math.random() * 0.8 + 0.2
+  }));
+  score = 0; lives = 3; over = false;
+  spawnT = 0; shootCD = 0; lastSent = -1; driver = '—';
+  best = loadHigh();
+  DK.ready();
+}
+
+function boom(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * 160 + 40;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5, color });
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Update
+// ═══════════════════════════════════════════════════════════════════════════
+function update(dt) {
+  // ---- input ----
+  let mx = 0, my = 0, shoot = false;
+  const gp = getPad();
+  driver = '—';
+  if (gp) {
+    if (Math.abs(gp.axes[0]) > 0.15) mx = gp.axes[0];
+    if (Math.abs(gp.axes[1]) > 0.15) my = gp.axes[1];
+    if (gp.buttons[14] && gp.buttons[14].pressed) mx = -1;
+    if (gp.buttons[15] && gp.buttons[15].pressed) mx = 1;
+    if (gp.buttons[12] && gp.buttons[12].pressed) my = -1;
+    if (gp.buttons[13] && gp.buttons[13].pressed) my = 1;
+    if (gp.buttons[0] && gp.buttons[0].pressed) shoot = true;
+    if (mx || my || shoot) driver = 'gamepad';
+  }
+  if (!mx && !my) {
+    if (keys['ArrowLeft'])  { mx = -1; driver = 'keyboard'; }
+    if (keys['ArrowRight']) { mx =  1; driver = 'keyboard'; }
+    if (keys['ArrowUp'])    { my = -1; driver = 'keyboard'; }
+    if (keys['ArrowDown'])  { my =  1; driver = 'keyboard'; }
+  }
+  if (keys['Space']) { shoot = true; if (driver === '—') driver = 'keyboard'; }
+
+  if (over) {
+    // Any button / Space restarts.
+    if (shoot) reset();
+    return;
+  }
+
+  // ---- player ----
+  player.x += mx * player.speed * dt;
+  player.y += my * player.speed * dt;
+  player.x = Math.max(16, Math.min(W - 16, player.x));
+  player.y = Math.max(H * 0.45, Math.min(H - 24, player.y));
+
+  // ---- shooting ----
+  shootCD -= dt;
+  if (shoot && shootCD <= 0) {
+    bullets.push({ x: player.x, y: player.y - 18 });
+    shootCD = 0.16;
+  }
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    bullets[i].y -= 620 * dt;
+    if (bullets[i].y < -10) bullets.splice(i, 1);
+  }
+
+  // ---- enemies ----
+  spawnT -= dt;
+  if (spawnT <= 0) {
+    const size = Math.random() * 14 + 16;
+    enemies.push({
+      x: Math.random() * (W - 60) + 30, y: -20, s: size,
+      vy: Math.random() * 60 + 70 + score * 0.4,
+      vx: (Math.random() - 0.5) * 60,
+      hp: size > 24 ? 2 : 1, rot: 0
+    });
+    spawnT = Math.max(0.25, 0.9 - score * 0.004);
+  }
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    e.y += e.vy * dt; e.x += e.vx * dt; e.rot += dt * 2;
+    if (e.x < 20 || e.x > W - 20) e.vx *= -1;
+
+    // hit player?
+    if (Math.abs(e.x - player.x) < e.s / 2 + 12 && Math.abs(e.y - player.y) < e.s / 2 + 12) {
+      enemies.splice(i, 1);
+      boom(e.x, e.y, '#E5484D', 18);
+      lives--;
+      if (lives <= 0) {
+        over = true;
+        if (score > best) { best = score; saveHigh(best); }
+        DK.gameOver(score);
+      }
+      continue;
+    }
+    if (e.y > H + 30) { enemies.splice(i, 1); continue; }
+
+    // bullet hit?
+    for (let b = bullets.length - 1; b >= 0; b--) {
+      if (Math.abs(bullets[b].x - e.x) < e.s / 2 + 3 &&
+          Math.abs(bullets[b].y - e.y) < e.s / 2 + 6) {
+        bullets.splice(b, 1);
+        e.hp--;
+        boom(e.x, e.y, '#F5C518', 5);
+        if (e.hp <= 0) {
+          enemies.splice(i, 1);
+          boom(e.x, e.y, '#5CE1E6', 14);
+          score += e.s > 24 ? 25 : 10;
+        }
+        break;
+      }
+    }
+  }
+
+  // ---- particles / stars ----
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (const s of stars) {
+    s.y += s.z * 40 * dt;
+    if (s.y > H) { s.y = -2; s.x = Math.random() * W; }
+  }
+
+  // ---- report score to the host (only on change) ----
+  if (score !== lastSent) { lastSent = score; DK.score(score); }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Draw
+// ═══════════════════════════════════════════════════════════════════════════
+function draw() {
+  ctx.fillStyle = '#080b12';
+  ctx.fillRect(0, 0, W, H);
+
+  for (const s of stars) {
+    ctx.globalAlpha = s.z;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(s.x, s.y, 1.5, 1.5);
+  }
+  ctx.globalAlpha = 1;
+
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = '#F5C518';
+  for (const b of bullets) ctx.fillRect(b.x - 1.5, b.y - 8, 3, 10);
+
+  for (const e of enemies) {
+    ctx.save();
+    ctx.translate(e.x, e.y); ctx.rotate(e.rot);
+    ctx.fillStyle = e.hp > 1 ? '#B84DE5' : '#E5484D';
+    ctx.fillRect(-e.s / 2, -e.s / 2, e.s, e.s);
+    ctx.restore();
+  }
+
+  if (!over) {
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.fillStyle = '#5CE1E6';
+    ctx.beginPath();
+    ctx.moveTo(0, -16); ctx.lineTo(12, 14); ctx.lineTo(0, 8); ctx.lineTo(-12, 14);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  // score / lives
+  ctx.fillStyle = '#d7dde5';
+  ctx.font = 'bold 18px ui-monospace, Menlo, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + score, 14, 30);
+  ctx.textAlign = 'right';
+  ctx.fillText('BEST ' + best, W - 14, 30);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#E5484D';
+  ctx.fillText('♥'.repeat(Math.max(0, lives)), 14, 54);
+
+  if (over) {
+    ctx.fillStyle = 'rgba(0,0,0,.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#E5484D';
+    ctx.font = 'bold 34px ui-monospace, Menlo, monospace';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 16);
+    ctx.fillStyle = '#d7dde5';
+    ctx.font = '15px ui-monospace, Menlo, monospace';
+    ctx.fillText('score ' + score + '   best ' + best, W / 2, H / 2 + 14);
+    ctx.fillStyle = '#8b96a5';
+    ctx.fillText('press A / Space to play again', W / 2, H / 2 + 44);
+  }
+
+  // Diagnostics — this is the part that tells you the plumbing works.
+  const gp = getPad();
+  hud.innerHTML =
+    'origin: <b>' + (window.origin || 'null') + '</b><br>' +
+    'gamepad: ' + (gp ? '<span class="ok">' + gp.id + '</span>'
+                      : '<span class="bad">none</span>') + '<br>' +
+    'keyboard: ' + (sawKey ? '<span class="ok">receiving</span>'
+                           : '<span class="bad">nothing yet</span>') + '<br>' +
+    'localStorage: ' + (storageOK ? '<span class="ok">works</span>'
+                                  : '<span class="bad">blocked (opaque origin)</span>') + '<br>' +
+    'driving: <span class="hi">' + driver + '</span>';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Loop
+// ═══════════════════════════════════════════════════════════════════════════
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 20);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
